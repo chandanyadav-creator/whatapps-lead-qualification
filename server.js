@@ -1,4 +1,3 @@
-
 require("dotenv").config();
 
 const express = require("express");
@@ -430,6 +429,9 @@ async function createContact(data, jobId) {
 
     const name = splitName(data.name);
 
+    // Email = mobile number + @neomail.com
+    const email = `${data.mobile}@neomail.com`;
+
     const contact = await hubspotRequest(
 
         "/crm/v3/objects/contacts",
@@ -445,9 +447,13 @@ async function createContact(data, jobId) {
 
                 phone: `+91${data.mobile}`,
 
+                email: email,
+
                 date_whatsapp: getHubSpotDateTimestamp(),
 
-                custom_offline_sources_trail: "Purchased Data"
+                custom_offline_sources_trail: "Purchased Data",
+
+                wa_creative: "purch"
 
             }
         },
@@ -459,7 +465,9 @@ async function createContact(data, jobId) {
     log("SUCCESS", "CONTACT_CREATED", "New contact created", {
 
         jobId,
-        contactId: contact.id
+        contactId: contact.id,
+        email: email,
+        wa_creative: "purch"
 
     });
 
@@ -739,7 +747,6 @@ async function processContact(job) {
     return result;
 
 }
-
 // ==================================================
 // 14. RETRYABLE ERROR CHECK
 // ==================================================
@@ -1242,7 +1249,6 @@ app.post("/webhook", (req, res) => {
     }
 
 });
-
 // ==================================================
 // 21. HEALTH CHECK
 // ==================================================
