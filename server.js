@@ -2,31 +2,40 @@
 require("dotenv").config();
 
 const express = require("express");
-const { Queue, Worker } = require("bullmq");
-const Redis = require("ioredis");
+const crypto = require("crypto");
 
 const app = express();
+
 app.use(express.json({ limit: "1mb" }));
 
+// ==========================================
+// CONFIGURATION
+// ==========================================
+
 const PORT = process.env.PORT || 3000;
+
 const HUBSPOT_TOKEN = process.env.HUBSPOT_ACCESS_TOKEN;
 const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET;
+
 const HUBSPOT_API = "https://api.hubapi.com";
 
-// Redis connection
-const redis = new Redis(process.env.REDIS_URL, {
-    maxRetriesPerRequest: null,
-    enableReadyCheck: true
-});
+const MAX_RETRIES = 5;
+const RETRY_DELAY = 3000;
+const MAX_QUEUE_SIZE = 10000;
 
-const queueName = "spandan-hubspot-contacts";
+// One job at a time
+const queue = [];
 
-// Persistent FIFO queue
-const contactQueue = new Queue(queueName, {
-    connection: redis
-});
+let isProcessing = false;
+let activeJob = null;
 
-// India date
+const jobHistory = new Map();
+const processedRequests = new Map();
+
+// ==========================================
+// INDIA DATE
+// ==========================================
+
 function getIndiaDate() {
     return new Intl.DateTimeFormat("en-CA", {
         timeZone: "Asia/Kolkata",
@@ -36,7 +45,18 @@ function getIndiaDate() {
     }).format(new Date());
 }
 
-// Normalize Indian mobile number
+function getHubSpotDateTimestamp() {
+    const date = getIndiaDate();
+
+    return String(
+        Date.parse(`${date}T00:00:00Z`)
+    );
+}
+
+// ==========================================
+// MOBILE NORMALIZATION
+// ==========================================
+
 function normalizeMobile(number) {
     let digits = String(number || "").replace(/\D/g, "");
 
@@ -51,8 +71,39 @@ function normalizeMobile(number) {
     return digits;
 }
 
-// HubSpot API helper
-async function hubspotRequest(endpoint, method, body) {
+// ==========================================
+// NAME SPLIT
+// ==========================================
+
+function splitName(fullName) {
+    const parts = String(fullName || "")
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean);
+
+    return {
+        firstname: parts[0] || "",
+        lastname: parts.slice(1).join(" ")
+    };
+}
+
+// ==========================================
+// DELAY HELPER
+// ==========================================
+
+function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+// ==========================================
+// HUBSPOT API REQUEST
+// ==========================================
+
+async function hubspotRequest(
+    endpoint,
+    method = "GET",
+    body = null
+) {
     const response = await fetch(
         `${HUBSPOT_API}${endpoint}`,
         {
@@ -61,33 +112,42 @@ async function hubspotRequest(endpoint, method, body) {
                 Authorization: `Bearer ${HUBSPOT_TOKEN}`,
                 "Content-Type": "application/json"
             },
-            body: body ? JSON.stringify(body) : undefined
+            body: body ? JSON.stringify(body) : undefined,
+            signal: AbortSignal.timeout(30000)
         }
     );
 
-    const result = await response.json();
+    const text = await response.text();
+
+    let result = {};
+
+    try {
+        result = text ? JSON.parse(text) : {};
+    } catch {
+        result = { message: text };
+    }
 
     if (!response.ok) {
-        throw new Error(
-            `HubSpot ${response.status}: ${JSON.stringify(result)}`
+        const error = new Error(
+            result.message ||
+            `HubSpot API returned ${response.status}`
         );
+
+        error.status = response.status;
+        error.body = result;
+
+        throw error;
     }
 
     return result;
 }
 
-// Split full name
-function splitName(name) {
-    const parts = String(name || "").trim().split(/\s+/);
+// ==========================================
+// FIND CONTACT
+// ==========================================
 
-    return {
-        firstname: parts[0] || "",
-        lastname: parts.slice(1).join(" ")
-    };
-}
-
-// Search contact using phone and mobilephone
 async function findContact(mobile) {
+
     const variants = [
         mobile,
         `+91${mobile}`,
@@ -98,14 +158,19 @@ async function findContact(mobile) {
     const filterGroups = [];
 
     for (const property of ["phone", "mobilephone"]) {
+
         for (const value of variants) {
+
             filterGroups.push({
-                filters: [{
-                    propertyName: property,
-                    operator: "EQ",
-                    value
-                }]
+                filters: [
+                    {
+                        propertyName: property,
+                        operator: "EQ",
+                        value
+                    }
+                ]
             });
+
         }
     }
 
@@ -125,27 +190,81 @@ async function findContact(mobile) {
     );
 
     return result.results.find(contact => {
-        return (
-            normalizeMobile(contact.properties.phone) === mobile ||
-            normalizeMobile(contact.properties.mobilephone) === mobile
+
+        const phone = normalizeMobile(
+            contact.properties.phone
         );
+
+        const mobilephone = normalizeMobile(
+            contact.properties.mobilephone
+        );
+
+        return phone === mobile || mobilephone === mobile;
+
     }) || null;
 }
 
-// Create contact note and associate it
-async function createContactNote(contactId, data) {
+// ==========================================
+// CREATE CONTACT
+// ==========================================
 
-    const noteLines = [
+async function createContact(data) {
+
+    const name = splitName(data.name);
+
+    return await hubspotRequest(
+        "/crm/v3/objects/contacts",
+        "POST",
+        {
+            properties: {
+                firstname: name.firstname,
+                lastname: name.lastname,
+                phone: `+91${data.mobile}`,
+
+                date_whatsapp: getHubSpotDateTimestamp(),
+
+                custom_offline_sources_trail: "Purchased Data"
+            }
+        }
+    );
+}
+
+// ==========================================
+// UPDATE EXISTING CONTACT
+// ONLY DATE_WHATSAPP
+// ==========================================
+
+async function updateContactDate(contactId) {
+
+    return await hubspotRequest(
+        `/crm/v3/objects/contacts/${contactId}`,
+        "PATCH",
+        {
+            properties: {
+                date_whatsapp: getHubSpotDateTimestamp()
+            }
+        }
+    );
+}
+
+// ==========================================
+// CREATE HUBSPOT NOTE
+// ==========================================
+
+async function createHubSpotNote(contactId, data) {
+
+    const noteBody = [
         "WhatsApp Button Click Details",
         "",
         `Button Clicked: ${data.template || "Not provided"}`,
         `Day: ${data.day || "Not provided"}`,
-        `Time: ${data.time || "Not provided"}`
-    ];
+        `Time: ${data.time || "Not provided"}`,
+        "",
+        `Mobile: +91${data.mobile}`,
+        `Received Date: ${getIndiaDate()}`
+    ].join("\n");
 
-    const noteBody = noteLines.join("\n");
-
-    // Create note in HubSpot
+    // Create note
     const note = await hubspotRequest(
         "/crm/v3/objects/notes",
         "POST",
@@ -163,184 +282,272 @@ async function createContactNote(contactId, data) {
         "PUT"
     );
 
-    console.log(
-        `Note created and associated with contact ${contactId}`
-    );
-
     return note.id;
 }
 
-// Main job processor
+// ==========================================
+// PROCESS CONTACT
+// ==========================================
+
 async function processContact(data) {
 
-    const mobile = normalizeMobile(data.mobile);
-
-    if (mobile.length !== 10) {
-        throw new Error("Invalid mobile number");
-    }
-
-    const currentDate = getIndiaDate();
-
-    // HubSpot date-only property timestamp (UTC midnight)
-    const dateTimestamp = String(
-        Date.parse(`${currentDate}T00:00:00Z`)
+    console.log(
+        `Processing mobile: ${data.mobile}`
     );
 
-    // Search contact
-    let contact = await findContact(mobile);
+    // Search existing contact
+    let contact = await findContact(data.mobile);
+
     let action;
 
     if (contact) {
 
-        // Existing contact: ONLY update WhatsApp date
-        await hubspotRequest(
-            `/crm/v3/objects/contacts/${contact.id}`,
-            "PATCH",
-            {
-                properties: {
-                    date_whatsapp: dateTimestamp
-                }
-            }
-        );
+        // Existing contact
+        await updateContactDate(contact.id);
 
         action = "updated";
 
-        console.log(`Existing contact updated: ${contact.id}`);
+        console.log(
+            `Existing contact updated: ${contact.id}`
+        );
 
     } else {
 
-        // New contact creation
-        const name = splitName(data.name);
-
-        contact = await hubspotRequest(
-            "/crm/v3/objects/contacts",
-            "POST",
-            {
-                properties: {
-                    firstname: name.firstname,
-                    lastname: name.lastname,
-                    phone: `+91${mobile}`,
-                    date_whatsapp: dateTimestamp,
-                    custom_offline_sources_trail: "Purchased Data"
-                }
-            }
-        );
+        // New contact
+        contact = await createContact(data);
 
         action = "created";
 
-        console.log(`New contact created: ${contact.id}`);
+        console.log(
+            `New contact created: ${contact.id}`
+        );
+
     }
 
-    // Create note for BOTH existing and new contacts
-    const noteId = await createContactNote(contact.id, data);
+    // Create note for both existing and new contacts
+    const noteId = await createHubSpotNote(
+        contact.id,
+        data
+    );
 
     return {
         status: "success",
         action,
         contactId: contact.id,
         noteId,
-        date: currentDate
+        date: getIndiaDate()
     };
 }
 
-// Worker: Only ONE job at a time
-const worker = new Worker(
-    queueName,
-    async job => {
+// ==========================================
+// RETRY PROCESS
+// ==========================================
 
-        console.log("Processing job:", job.id);
+async function processWithRetry(job) {
 
-        const result = await processContact(job.data);
+    for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
 
-        console.log("Completed job:", job.id, result);
+        try {
 
-        return result;
-    },
-    {
-        connection: redis,
-        concurrency: 1,
+            console.log(
+                `Job ${job.id}: Attempt ${attempt}/${MAX_RETRIES}`
+            );
 
-        // Rate limit HubSpot requests at job level
-        limiter: {
-            max: 100,
-            duration: 60000
+            return await processContact(job.data);
+
+        } catch (error) {
+
+            console.error(
+                `Job ${job.id} failed:`,
+                error.message
+            );
+
+            if (attempt === MAX_RETRIES) {
+                throw error;
+            }
+
+            // Longer wait for rate limits and server errors
+            const retryDelay =
+                error.status === 429
+                    ? 15000
+                    : RETRY_DELAY * attempt;
+
+            await sleep(retryDelay);
         }
     }
-);
+}
 
-// Worker events
-worker.on("completed", job => {
-    console.log(`Job completed: ${job.id}`);
-});
+// ==========================================
+// QUEUE PROCESSOR
+// ONE JOB AT A TIME
+// ==========================================
 
-worker.on("failed", (job, error) => {
-    console.error(
-        `Job failed: ${job?.id}`,
-        error.message
-    );
-});
+async function processQueue() {
 
-// Webhook endpoint
-app.post("/webhook", async (req, res) => {
+    if (isProcessing) return;
+
+    isProcessing = true;
 
     try {
 
+        while (queue.length > 0) {
+
+            const job = queue.shift();
+
+            activeJob = job;
+
+            job.status = "processing";
+            job.startedAt = new Date().toISOString();
+
+            try {
+
+                const result = await processWithRetry(job);
+
+                job.status = "completed";
+                job.result = result;
+
+                console.log(
+                    `Job completed: ${job.id}`
+                );
+
+            } catch (error) {
+
+                job.status = "failed";
+                job.error = error.message;
+
+                console.error(
+                    `Job permanently failed: ${job.id}`
+                );
+
+            }
+
+            job.completedAt = new Date().toISOString();
+
+            jobHistory.set(job.id, {
+                id: job.id,
+                status: job.status,
+                result: job.result || null,
+                error: job.error || null,
+                completedAt: job.completedAt
+            });
+
+            activeJob = null;
+
+            // Small gap between contacts
+            await sleep(500);
+        }
+
+    } finally {
+
+        isProcessing = false;
+        activeJob = null;
+
+        // Handle a job added near processor shutdown
+        if (queue.length > 0) {
+            setImmediate(processQueue);
+        }
+
+    }
+}
+
+// ==========================================
+// ADD JOB TO QUEUE
+// ==========================================
+
+function addToQueue(data) {
+
+    if (queue.length >= MAX_QUEUE_SIZE) {
+        throw new Error("Queue is full");
+    }
+
+    const job = {
+        id: crypto.randomUUID(),
+        data,
+        status: "waiting",
+        createdAt: new Date().toISOString()
+    };
+
+    jobHistory.set(job.id, job);
+
+    queue.push(job);
+
+    // Start processing
+    setImmediate(processQueue);
+
+    return job;
+}
+
+// ==========================================
+// WEBHOOK ENDPOINT
+// ==========================================
+
+app.post("/webhook", (req, res) => {
+
+    try {
+
+        // Authentication
         if (
             WEBHOOK_SECRET &&
             req.headers["x-webhook-secret"] !== WEBHOOK_SECRET
         ) {
+
             return res.status(401).json({
                 status: "error",
                 message: "Unauthorized"
             });
+
         }
 
-        const data = req.body;
+        const body = req.body || {};
 
-        const mobile = normalizeMobile(data.mobile);
+        const mobile = normalizeMobile(body.mobile);
 
         if (mobile.length !== 10) {
+
             return res.status(400).json({
                 status: "error",
-                message: "Valid 10-digit mobile required"
+                message: "Valid 10-digit Indian mobile required"
             });
+
         }
 
-        // Add job to persistent queue
-        const job = await contactQueue.add(
-            "process-hubspot-contact",
-            {
-                name: String(data.name || ""),
-                mobile,
-                day: String(data.day || ""),
-                time: String(data.time || ""),
-                template: String(
-                    data.template || "Unknown Button"
-                )
-            },
-            {
-                attempts: 5,
+        const data = {
+            name: String(body.name || "").trim(),
+            mobile,
+            day: String(body.day || "").trim(),
+            time: String(body.time || "").trim(),
+            template: String(body.template || "").trim()
+                || "Unknown Button"
+        };
 
-                backoff: {
-                    type: "exponential",
-                    delay: 5000
-                },
+        // Optional idempotency key
+        const requestId = String(
+            body.requestId ||
+            req.headers["idempotency-key"] ||
+            ""
+        ).trim();
 
-                removeOnComplete: {
-                    age: 86400,
-                    count: 5000
-                },
+        if (requestId && processedRequests.has(requestId)) {
 
-                removeOnFail: false
-            }
-        );
+            return res.status(202).json({
+                status: "duplicate",
+                jobId: processedRequests.get(requestId),
+                message: "Request already received"
+            });
 
-        console.log("Job added to queue:", job.id);
+        }
 
-        // Return immediately; worker processes in background
+        // Add to queue
+        const job = addToQueue(data);
+
+        if (requestId) {
+            processedRequests.set(requestId, job.id);
+        }
+
         return res.status(202).json({
             status: "queued",
             jobId: job.id,
+            position: queue.length + (activeJob ? 1 : 0),
             message: "Contact added to processing queue"
         });
 
@@ -352,41 +559,92 @@ app.post("/webhook", async (req, res) => {
             status: "error",
             message: error.message
         });
+
     }
 });
 
-// Queue status endpoint
-app.get("/queue-status", async (req, res) => {
+// ==========================================
+// HEALTH CHECK
+// ==========================================
 
-    try {
+app.get("/", (req, res) => {
 
-        const counts = await contactQueue.getJobCounts(
-            "waiting",
-            "active",
-            "completed",
-            "failed",
-            "delayed"
-        );
+    res.json({
+        status: "running",
+        service: "Spandan HubSpot Automation",
+        queue: "active"
+    });
 
-        res.json({
-            status: "success",
-            queue: counts,
-            processing: counts.active,
-            pending: counts.waiting
-        });
+});
 
-    } catch (error) {
+// ==========================================
+// QUEUE STATUS
+// ==========================================
 
-        res.status(500).json({
+app.get("/queue-status", (req, res) => {
+
+    const completed = [...jobHistory.values()]
+        .filter(job => job.status === "completed").length;
+
+    const failed = [...jobHistory.values()]
+        .filter(job => job.status === "failed").length;
+
+    res.json({
+        status: "success",
+
+        queue: {
+            waiting: queue.length,
+            active: activeJob ? 1 : 0,
+            completed,
+            failed
+        },
+
+        currentJob: activeJob
+            ? activeJob.id
+            : null,
+
+        processing: isProcessing
+    });
+
+});
+
+// ==========================================
+// JOB DETAILS
+// ==========================================
+
+app.get("/job/:id", (req, res) => {
+
+    const job = jobHistory.get(req.params.id);
+
+    if (!job) {
+
+        return res.status(404).json({
             status: "error",
-            message: error.message
+            message: "Job not found"
         });
+
     }
+
+    res.json(job);
+
 });
 
-// Start server
+// ==========================================
+// START SERVER
+// ==========================================
+
+if (!HUBSPOT_TOKEN) {
+    throw new Error("HUBSPOT_ACCESS_TOKEN is missing");
+}
+
 app.listen(PORT, () => {
+
     console.log(
-        `Spandan HubSpot Queue Server running on ${PORT}`
+        `Spandan HubSpot server running on port ${PORT}`
     );
+
+    console.log(
+        "Sequential queue processing enabled"
+    );
+
 });
